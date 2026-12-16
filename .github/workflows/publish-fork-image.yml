@@ -48,5 +48,7 @@ jobs:
           platforms: linux/amd64
           pull: true
           push: true
+          build-args: |
+            PYTHON_IMAGE=public.ecr.aws/docker/library/python
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

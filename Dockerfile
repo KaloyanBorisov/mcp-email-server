@@ -10,12 +10,13 @@
 # server over streamable-http instead of stdio), and that path was the
 # de-facto interface of the previous image.
 
+ARG PYTHON_IMAGE=python
 ARG PYTHON_VERSION=3.13
 ARG UV_VERSION=0.11.29
 
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 
-FROM python:${PYTHON_VERSION}-slim AS builder
+FROM ${PYTHON_IMAGE}:${PYTHON_VERSION}-slim AS builder
 
 COPY --from=uv /uv /bin/uv
 
@@ -31,7 +32,7 @@ RUN uv sync --frozen --no-install-project --no-dev
 COPY mcp_email_server ./mcp_email_server
 RUN uv sync --frozen --no-dev --no-editable
 
-FROM python:${PYTHON_VERSION}-slim AS runtime
+FROM ${PYTHON_IMAGE}:${PYTHON_VERSION}-slim AS runtime
 
 LABEL org.opencontainers.image.source="https://github.com/Wh1isper/mcp-email-server" \
       org.opencontainers.image.description="MCP server for IMAP and SMTP email workflows" \
