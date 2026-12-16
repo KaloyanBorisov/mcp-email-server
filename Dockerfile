@@ -10,7 +10,7 @@
 # server over streamable-http instead of stdio), and that path was the
 # de-facto interface of the previous image.
 
-ARG PYTHON_IMAGE=python
+ARG PYTHON_IMAGE=public.ecr.aws/docker/library/python
 ARG PYTHON_VERSION=3.13
 ARG UV_VERSION=0.11.29
 

@@ -210,7 +210,7 @@ def test_container_build_context_and_runtime_copy_are_restricted() -> None:
 
 def test_container_runtime_upgrades_debian_and_removes_python_installers() -> None:
     dockerfile = (REPOSITORY / "Dockerfile").read_text(encoding="utf-8")
-    _, runtime = dockerfile.split("FROM python:${PYTHON_VERSION}-slim AS runtime\n", maxsplit=1)
+    _, runtime = dockerfile.split("FROM ${PYTHON_IMAGE}:${PYTHON_VERSION}-slim AS runtime\n", maxsplit=1)
     commands = " ".join(runtime.replace("\\\n", "").split())
     assert (
         "RUN apt-get update && apt-get upgrade -y --no-install-recommends"
@@ -462,10 +462,13 @@ def test_container_security_workflow_scans_selected_and_published_runtime_images
     steps = _workflow_steps(workflow_path, "scan")
     build = next(step for step in steps if step.get("name") == "Build runtime image from selected commit")
     assert build["if"] == "github.event_name != 'schedule'"
-    assert build["run"] == "docker build --pull --tag mcp-email-server:security ."
+    assert (
+        build["run"]
+        == "docker build --pull --build-arg PYTHON_IMAGE=public.ecr.aws/docker/library/python --tag mcp-email-server:security ."
+    )
     scan = next(step for step in steps if str(step.get("uses", "")).startswith("aquasecurity/trivy-action@"))
     options = scan["with"]
-    assert "ghcr.io/wh1isper/mcp-email-server:latest" in options["image-ref"]
+    assert "ghcr.io/kaloyanborisov/mcp-email-server:latest" in options["image-ref"]
     assert "mcp-email-server:security" in options["image-ref"]
     assert options["scan-type"] == "image"
     assert options["scanners"] == "vuln"
@@ -526,22 +529,22 @@ def test_ci_and_release_use_the_same_exact_artifact_verification_path() -> None:
     container_steps = _workflow_steps(release, "publish-container")
     container_actions = {step.get("uses") for step in container_steps if step.get("uses")}
     assert {
-        "actions/checkout@v6",
-        "docker/setup-qemu-action@v3",
-        "docker/setup-buildx-action@v3",
-        "docker/login-action@v3",
-        "docker/metadata-action@v5",
-        "docker/build-push-action@v6",
+        "actions/checkout@v7",
+        "docker/setup-qemu-action@v4",
+        "docker/setup-buildx-action@v4",
+        "docker/login-action@v4",
+        "docker/metadata-action@v6",
+        "docker/build-push-action@v7",
     } <= container_actions
-    container_build = next(step for step in container_steps if step.get("uses") == "docker/build-push-action@v6")
+    container_build = next(step for step in container_steps if step.get("uses") == "docker/build-push-action@v7")
     container_options = container_build["with"]
     assert isinstance(container_options, dict)
     assert container_options["platforms"] == "linux/amd64,linux/arm64"
     assert container_options["push"] is True
-    metadata = next(step for step in container_steps if step.get("uses") == "docker/metadata-action@v5")
+    metadata = next(step for step in container_steps if step.get("uses") == "docker/metadata-action@v6")
     metadata_options = metadata["with"]
     assert isinstance(metadata_options, dict)
-    assert metadata_options["images"] == "ghcr.io/wh1isper/mcp-email-server"
+    assert metadata_options["images"] == "ghcr.io/${{ github.repository_owner }}/mcp-email-server"
 
     workflow = yaml.safe_load(release.read_text(encoding="utf-8"))
     assert workflow["permissions"] == {"contents": "read"}
@@ -550,7 +553,7 @@ def test_ci_and_release_use_the_same_exact_artifact_verification_path() -> None:
         assert _workflow_job(release, job_name).get("permissions", {"contents": "read"}) != {"contents": "write"}
 
     source_steps = _workflow_steps(release, "verify-release-source")
-    source_checkout = next(step for step in source_steps if step.get("uses") == "actions/checkout@v6")
+    source_checkout = next(step for step in source_steps if step.get("uses") == "actions/checkout@v7")
     checkout_options = source_checkout["with"]
     assert isinstance(checkout_options, dict)
     assert checkout_options == {"ref": "${{ github.sha }}", "fetch-depth": 0}
@@ -567,7 +570,7 @@ def test_ci_and_release_use_the_same_exact_artifact_verification_path() -> None:
     stamp_command = 'python3 dev/set_release_version.py "${{ needs.verify-release-source.outputs.release_version }}"'
     for job_name in ("release-python-matrix", "release-validation-and-build", "publish-container"):
         steps = _workflow_steps(release, job_name)
-        checkout = next(step for step in steps if step.get("uses") == "actions/checkout@v6")
+        checkout = next(step for step in steps if step.get("uses") == "actions/checkout@v7")
         options = checkout["with"]
         assert isinstance(options, dict)
         assert options["ref"] == expected_ref
