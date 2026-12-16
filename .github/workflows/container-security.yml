@@ -18,18 +18,18 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Check out selected commit
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Build runtime image from selected commit
         if: github.event_name != 'schedule'
-        run: docker build --pull --tag mcp-email-server:security .
+        run: docker build --pull --build-arg PYTHON_IMAGE=public.ecr.aws/docker/library/python --tag mcp-email-server:security .
 
       - name: Scan runtime image
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: ${{ github.event_name == 'schedule' && 'ghcr.io/wh1isper/mcp-email-server:latest' || 'mcp-email-server:security' }}
+          image-ref: ${{ github.event_name == 'schedule' && 'ghcr.io/kaloyanborisov/mcp-email-server:latest' || 'mcp-email-server:security' }}
           scan-type: image
           scanners: vuln
           format: sarif
