@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import hashlib
 import os
 import time
@@ -196,8 +197,22 @@ class ImapConnectionPool:
         for entry in entries:
             await _close_imap_quietly(entry.imap)
 
+    def close_transports_sync(self) -> None:
+        """Best-effort synchronous transport close for process exit."""
+        entries: list[_IdleEntry] = []
+        for bucket in self._idle.values():
+            entries.extend(bucket)
+        self._idle.clear()
+        for entry in entries:
+            protocol = getattr(entry.imap, "protocol", None)
+            transport = getattr(protocol, "transport", None) if protocol is not None else None
+            if transport is not None:
+                with suppress(Exception):
+                    transport.close()
+
 
 _GLOBAL_IMAP_POOL = ImapConnectionPool()
+atexit.register(_GLOBAL_IMAP_POOL.close_transports_sync)
 
 
 def get_imap_pool() -> ImapConnectionPool:

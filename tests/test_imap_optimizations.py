@@ -6,10 +6,11 @@ import pytest
 from pydantic import SecretStr
 
 from mcp_email_server.adapters.reads import ClassicReadProvider
+from mcp_email_server.app import _application_lifespan
 from mcp_email_server.application.reads import GetEmailContentQuery, ReadAccountSnapshot
 from mcp_email_server.config import EmailServer, EmailSettings
 from mcp_email_server.emails.classic import ClassicEmailHandler, EmailClient
-from mcp_email_server.emails.imap_pool import ImapConnectionPool, imap_pool_ttl_seconds
+from mcp_email_server.emails.imap_pool import ImapConnectionPool, get_imap_pool, imap_pool_ttl_seconds
 
 
 def _server(user_name: str = "user@example.test") -> EmailServer:
@@ -225,3 +226,26 @@ async def test_batch_fetch_headers_parses_header_fields_response() -> None:
         "42",
         "(FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID)]<0.65537>)",
     )
+
+
+@pytest.mark.asyncio
+async def test_application_lifespan_preserves_imap_pool_in_stateless_http_mode() -> None:
+    pool = get_imap_pool()
+    await pool.close_all()
+    server = _server()
+    conn = _mock_imap()
+    await pool.release(server, conn, healthy=True, ttl_seconds=60.0)
+
+    stateless_mcp = MagicMock()
+    stateless_mcp.settings.stateless_http = True
+    async with _application_lifespan(stateless_mcp):
+        pass
+    assert conn.logout.await_count == 0
+    assert len(pool._idle) == 1
+
+    stateful_mcp = MagicMock()
+    stateful_mcp.settings.stateless_http = False
+    async with _application_lifespan(stateful_mcp):
+        pass
+    assert conn.logout.await_count == 1
+    assert len(pool._idle) == 0

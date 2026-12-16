@@ -54,6 +54,7 @@ from mcp_email_server.application.reads import (
 )
 from mcp_email_server.application.senders import SenderPolicyDeniedError
 from mcp_email_server.emails.headers import DEFAULT_CONTENT_HEADERS, HEADER_NAME_PATTERN
+from mcp_email_server.emails.imap_pool import get_imap_pool
 from mcp_email_server.emails.models import (
     AttachmentDownloadResponse,
     CreateMailboxResult,
@@ -258,12 +259,14 @@ def _tagged_send_result(outcome: SendMutationOutcome) -> str:
 
 
 @asynccontextmanager
-async def _application_lifespan(_server: FastMCP) -> AsyncIterator[dict[str, object]]:
+async def _application_lifespan(server: FastMCP) -> AsyncIterator[dict[str, object]]:
     try:
         yield {}
     finally:
         with anyio.CancelScope(shield=True):
             await close_application_runtime()
+            if not server.settings.stateless_http:
+                await get_imap_pool().close_all()
 
 
 def _protocol_tool_result(result: ProtocolResult) -> CallToolResult:
