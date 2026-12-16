@@ -14,6 +14,7 @@ from mcp_email_server.application.metadata import MetadataQueryService
 from mcp_email_server.application.mutations import MutationServices
 from mcp_email_server.application.protocol import ProtocolCommandService
 from mcp_email_server.application.reads import ReadServices
+from mcp_email_server.emails.imap_pool import get_imap_pool
 from mcp_email_server.large_results import LocalLargeResultWriter, local_large_results_supported
 
 
@@ -32,6 +33,7 @@ class ApplicationRuntime:
 
     async def aclose(self) -> None:
         """Close process-scoped resources and remove private result artifacts."""
+        await get_imap_pool().close_all()
         if self.large_results is not None:
             await self.large_results.aclose()
 

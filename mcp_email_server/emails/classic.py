@@ -7,8 +7,8 @@ import re
 import ssl
 import time
 import unicodedata
-from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import suppress
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email import encoders
@@ -81,6 +81,7 @@ from mcp_email_server.emails import EmailHandler, charsets
 from mcp_email_server.emails.calendar import CalendarEventKey, parse_calendar_events
 from mcp_email_server.emails.content_view import read_content_view
 from mcp_email_server.emails.headers import ContentHeaderLimitError, select_content_headers
+from mcp_email_server.emails.imap_pool import get_imap_pool, imap_pool_ttl_seconds
 from mcp_email_server.emails.models import (
     AttachmentDownloadResponse,
     CalendarEvent,
@@ -1630,6 +1631,16 @@ def _format_sender(sender_name: str, sender_address: str) -> str:
     return f'"{quoted_name}" <{sender_address}>' if quoted_name else sender_address
 
 
+_METADATA_HEADER_FIELDS = "FROM TO CC SUBJECT DATE MESSAGE-ID"
+
+
+@dataclass
+class _SharedImapSession:
+    imap: aioimaplib.IMAP4_SSL | aioimaplib.IMAP4 | None = None
+    selected: bool = False
+    healthy: bool = True
+
+
 class EmailClient:
     def __init__(
         self,
@@ -1660,6 +1671,7 @@ class EmailClient:
         self.smtp_use_tls = self.email_server.use_ssl
         self.smtp_start_tls = self.email_server.start_ssl
         self.smtp_verify_ssl = self.email_server.verify_ssl
+        self._shared_imap_sessions: dict[str, _SharedImapSession] = {}
 
     def _check_mutation_authority(self) -> None:
         if self.mutation_guard is not None:
@@ -1695,6 +1707,108 @@ class EmailClient:
         """Create, greet, and optionally STARTTLS-upgrade an IMAP connection."""
         imap = self._imap_connect(timeout=timeout)
         return await self._prepare_imap_connection(imap, self.email_server)
+
+    async def _acquire_authenticated_imap(
+        self,
+        *,
+        server: EmailServer | None = None,
+        timeout: float | None = None,
+    ) -> aioimaplib.IMAP4_SSL | aioimaplib.IMAP4:
+        """Acquire a logged-in IMAP connection (pooled when TTL > 0, fresh otherwise)."""
+        target = server or self.email_server
+        connect_fn = (
+            (lambda: self._connect_imap(timeout=timeout))
+            if server is None
+            else (lambda: self._connect_imap_server(target))
+        )
+        password = target.password.get_secret_value()
+        if imap_pool_ttl_seconds() > 0:
+            imap, _ = await get_imap_pool().acquire(
+                target,
+                connect_fn=connect_fn,
+                login_fn=lambda conn: _imap_login(conn, target.user_name, password),
+                id_fn=_send_imap_id,
+            )
+            return imap
+        imap = await connect_fn()
+        try:
+            await _imap_login(imap, target.user_name, password)
+            await _send_imap_id(imap)
+        except BaseException:
+            await self._release_authenticated_imap(imap, server=target, healthy=False, best_effort=True)
+            raise
+        return imap
+
+    async def _release_authenticated_imap(
+        self,
+        imap: aioimaplib.IMAP4_SSL | aioimaplib.IMAP4,
+        *,
+        server: EmailServer | None = None,
+        healthy: bool,
+        discard: bool = False,
+        bounded_close: bool = False,
+        best_effort: bool = False,
+    ) -> None:
+        """Return a healthy IMAP connection to the pool or close it."""
+        if imap_pool_ttl_seconds() > 0:
+            await get_imap_pool().release(server or self.email_server, imap, healthy=healthy and not discard)
+            return
+        if bounded_close:
+            await _close_metadata_imap(imap, discard=discard)
+        elif best_effort:
+            await _best_effort_imap_logout(imap)
+        else:
+            try:
+                await imap.logout()
+            except Exception:
+                logger.info("IMAP logout failed")
+
+    @asynccontextmanager
+    async def _imap_session(
+        self,
+        *,
+        server: EmailServer | None = None,
+        timeout: float | None = None,
+        bounded_close: bool = False,
+        best_effort: bool = False,
+    ) -> AsyncIterator[aioimaplib.IMAP4_SSL | aioimaplib.IMAP4]:
+        """Acquire an authenticated IMAP connection and release or close it on exit."""
+        imap = await self._acquire_authenticated_imap(server=server, timeout=timeout)
+        healthy = True
+        discard = False
+        try:
+            yield imap
+        except (TimeoutError, aioimaplib.CommandTimeout, asyncio.CancelledError):
+            healthy = False
+            discard = True
+            raise
+        except BaseException:
+            healthy = False
+            raise
+        finally:
+            await self._release_authenticated_imap(
+                imap,
+                server=server,
+                healthy=healthy,
+                discard=discard,
+                bounded_close=bounded_close,
+                best_effort=best_effort,
+            )
+
+    @asynccontextmanager
+    async def shared_imap_session(self, mailbox: str) -> AsyncIterator[None]:
+        """Share one authenticated, SELECTed IMAP connection across sequential body fetches."""
+        if mailbox in self._shared_imap_sessions:
+            yield
+            return
+        session = _SharedImapSession()
+        self._shared_imap_sessions[mailbox] = session
+        try:
+            yield
+        finally:
+            self._shared_imap_sessions.pop(mailbox, None)
+            if session.imap is not None:
+                await self._release_authenticated_imap(session.imap, healthy=session.healthy)
 
     @staticmethod
     async def _abort_imap_connection(imap: aioimaplib.IMAP4_SSL | aioimaplib.IMAP4) -> None:
@@ -2311,7 +2425,8 @@ class EmailClient:
         results: dict[str, dict[str, Any]] = {}
         budget = header_budget or _MetadataHeaderBudget()
         partial = f"<0.{MAX_METADATA_HEADER_BYTES + 1}>"
-        fetch_item = f"(FLAGS BODY.PEEK[HEADER]{partial})" if include_flags else f"BODY.PEEK[HEADER]{partial}"
+        header_spec = f"BODY.PEEK[HEADER.FIELDS ({_METADATA_HEADER_FIELDS})]{partial}"
+        fetch_item = f"(FLAGS {header_spec})" if include_flags else header_spec
         chunk_size = min(chunk_size, _header_fetch_uid_limit())
         for start in range(0, len(str_ids), chunk_size):
             chunk = str_ids[start : start + chunk_size]
@@ -2320,7 +2435,7 @@ class EmailClient:
             _raise_for_imap_command_failure(response, f"FETCH headers for {len(chunk)} UIDs")
             _, data = response
             for i, item in enumerate(data):
-                if not isinstance(item, bytes) or b"BODY[HEADER]" not in item:
+                if not isinstance(item, bytes) or b"BODY[HEADER" not in item:
                     continue
                 uid_match = re.search(rb"UID (\d+)", item)
                 protocol_items = [item]
@@ -2385,21 +2500,13 @@ class EmailClient:
         _validate_imap_uids(email_ids)
         if len(email_ids) > 100:
             raise ValueError("email_ids must contain at most 100 values")
-        imap = await self._connect_imap()
-        try:
-            await _imap_login(imap, self.email_server.user_name, self.email_server.password.get_secret_value())
-            await _send_imap_id(imap)
+        async with self._imap_session(bounded_close=True) as imap:
             select_response = await imap.select(_quote_mailbox(mailbox))
             _raise_for_imap_error(select_response, f"SELECT mailbox {mailbox}")
             flags = await self._batch_fetch_flags(imap, email_ids)
             if set(flags) != set(email_ids):
                 raise RuntimeError("Provider returned incomplete flag metadata")
             return flags
-        except (TimeoutError, aioimaplib.CommandTimeout, asyncio.CancelledError):
-            _discard_metadata_imap(imap)
-            raise
-        finally:
-            await _close_metadata_imap(imap)
 
     async def _batch_fetch_senders(
         self,
@@ -2695,16 +2802,8 @@ class EmailClient:
 
     async def get_mailbox_state(self, mailbox: str = "INBOX") -> MailboxState:
         """Read the small provider state needed to qualify a complete projection."""
-        imap = await self._connect_imap()
-        try:
-            await _imap_login(imap, self.email_server.user_name, self.email_server.password.get_secret_value())
-            await _send_imap_id(imap)
+        async with self._imap_session(bounded_close=True) as imap:
             return await self._status_mailbox(imap, mailbox)
-        except (TimeoutError, aioimaplib.CommandTimeout, asyncio.CancelledError):
-            _discard_metadata_imap(imap)
-            raise
-        finally:
-            await _close_metadata_imap(imap)
 
     async def get_mailbox_metadata_snapshot(  # noqa: C901 - bounded snapshot evidence checks
         self,
@@ -2733,14 +2832,13 @@ class EmailClient:
         batch_limit = metadata_refresh_batch_limit()
         uid_ceiling = max(candidate_limit, maximum_window)
         async with asyncio.timeout(timeout_seconds):
-            imap = await self._connect_imap(timeout=timeout_seconds)
+            imap = await self._acquire_authenticated_imap(timeout=timeout_seconds)
         observed_at = datetime.now(UTC)
         mailbox_info = MailboxInfo(name=mailbox, delimiter="", flags=[])
         batch_failed = False
+        healthy = True
         try:
             async with asyncio.timeout(timeout_seconds):
-                await _imap_login(imap, self.email_server.user_name, self.email_server.password.get_secret_value())
-                await _send_imap_id(imap)
                 list_response = await imap.list(
                     '""',
                     _quote_mailbox(mailbox),  # pyright: ignore[reportArgumentType]
@@ -2839,9 +2937,12 @@ class EmailClient:
             )
         except (TimeoutError, aioimaplib.CommandTimeout, asyncio.CancelledError):
             batch_failed = True
+            healthy = False
             raise
         finally:
-            await _close_metadata_imap(imap, discard=batch_failed)
+            await self._release_authenticated_imap(
+                imap, healthy=healthy and not batch_failed, discard=batch_failed, bounded_close=True
+            )
 
     async def get_mailbox_uid_delta(  # noqa: C901 - explicit UIDVALIDITY and append-only evidence checks
         self,
@@ -2873,11 +2974,11 @@ class EmailClient:
                 uidvalidity_changed=False,
                 resumable=False,
             )
-        imap = await self._connect_imap()
+        imap = await self._acquire_authenticated_imap()
         mailbox_info = MailboxInfo(name=mailbox, delimiter="", flags=[])
+        discard = False
+        healthy = True
         try:
-            await _imap_login(imap, self.email_server.user_name, self.email_server.password.get_secret_value())
-            await _send_imap_id(imap)
             list_response = await imap.list(
                 '""',
                 _quote_mailbox(mailbox),  # pyright: ignore[reportArgumentType]
@@ -2949,10 +3050,11 @@ class EmailClient:
                 resumable=resumable,
             )
         except (TimeoutError, aioimaplib.CommandTimeout, asyncio.CancelledError):
-            _discard_metadata_imap(imap)
+            discard = True
+            healthy = False
             raise
         finally:
-            await _close_metadata_imap(imap)
+            await self._release_authenticated_imap(imap, healthy=healthy, discard=discard, bounded_close=True)
 
     async def get_emails_metadata(  # noqa: C901 - bounded compatibility query decision tree
         self,
@@ -2982,11 +3084,10 @@ class EmailClient:
         non_ascii_search = self._non_ascii_search_encoding()
         before_utc = normalize_datetime_boundary(before, field_name="before")
         since_utc = normalize_datetime_boundary(since, field_name="since")
-        imap = await self._connect_imap()
+        imap = await self._acquire_authenticated_imap()
+        discard = False
+        healthy = True
         try:
-            # Login and select mailbox
-            await _imap_login(imap, self.email_server.user_name, self.email_server.password.get_secret_value())
-            await _send_imap_id(imap)
             select_response = await imap.select(_quote_mailbox(mailbox))
             _raise_for_imap_error(select_response, f"SELECT mailbox {mailbox}")
 
@@ -3113,10 +3214,11 @@ class EmailClient:
             page_emails = [metadata_by_uid[uid] for uid in page_uids]
             return len(email_ids), page_emails
         except (TimeoutError, aioimaplib.CommandTimeout, asyncio.CancelledError):
-            _discard_metadata_imap(imap)
+            discard = True
+            healthy = False
             raise
         finally:
-            await _close_metadata_imap(imap)
+            await self._release_authenticated_imap(imap, healthy=healthy, discard=discard, bounded_close=True)
 
     def _check_email_content(self, data: list) -> bool:
         """Check whether a FETCH response contains a full-message literal."""
@@ -3177,7 +3279,7 @@ class EmailClient:
 
         return None
 
-    async def get_email_body_by_id(
+    async def get_email_body_by_id(  # noqa: C901 - shared session plus per-message parse guards
         self,
         email_id: str,
         mailbox: str = "INBOX",
@@ -3192,13 +3294,20 @@ class EmailClient:
     ) -> dict[str, Any] | None:
         del mark_as_read  # Compatibility argument; the application owns the mutation.
         validate_imap_uid(email_id)
-        imap = await self._connect_imap()
+        shared = self._shared_imap_sessions.get(mailbox)
+        owns_connection = shared is None
+        healthy = True
+        imap: aioimaplib.IMAP4_SSL | aioimaplib.IMAP4 | None = None
         try:
-            # Login and select mailbox
-            await _imap_login(imap, self.email_server.user_name, self.email_server.password.get_secret_value())
-            await _send_imap_id(imap)
-            select_response = await imap.select(_quote_mailbox(mailbox))
-            _raise_for_imap_error(select_response, f"SELECT mailbox {mailbox}")
+            if shared is not None and shared.imap is not None and shared.selected:
+                imap = shared.imap
+            else:
+                imap = await self._acquire_authenticated_imap()
+                select_response = await imap.select(_quote_mailbox(mailbox))
+                _raise_for_imap_error(select_response, f"SELECT mailbox {mailbox}")
+                if shared is not None:
+                    shared.imap = imap
+                    shared.selected = True
 
             # Sender allowlist: check the From header BEFORE reading the body, so a blocked
             # message is never fetched/parsed, never marked read, and is indistinguishable from
@@ -3250,13 +3359,20 @@ class EmailClient:
             # Marking is intentionally owned by the application mutation
             # service after a successful body retrieval.
             return email_data
-
+        except ContentHeaderLimitError:
+            raise
+        except BaseException:
+            healthy = False
+            if shared is not None and imap is not None:
+                shared.healthy = False
+                shared.imap = None
+                shared.selected = False
+                await self._release_authenticated_imap(imap, healthy=False)
+                imap = None
+            raise
         finally:
-            # Ensure we logout properly
-            try:
-                await imap.logout()
-            except Exception:
-                logger.info("IMAP logout failed")
+            if owns_connection and imap is not None:
+                await self._release_authenticated_imap(imap, healthy=healthy)
 
     async def fetch_attachment(
         self,
@@ -3280,10 +3396,7 @@ class EmailClient:
             A dictionary with download result information.
         """
         validate_imap_uid(email_id)
-        imap = await self._connect_imap()
-        try:
-            await _imap_login(imap, self.email_server.user_name, self.email_server.password.get_secret_value())
-            await _send_imap_id(imap)
+        async with self._imap_session() as imap:
             select_response = await imap.select(_quote_mailbox(mailbox))
             _raise_for_imap_error(select_response, f"SELECT mailbox {mailbox}")
 
@@ -3330,12 +3443,6 @@ class EmailClient:
                 "content": attachment_data,
                 **({"decrypted": True} if decrypted else {}),
             }
-
-        finally:
-            try:
-                await imap.logout()
-            except Exception:
-                logger.info("IMAP logout failed")
 
     async def download_attachment(
         self,
@@ -3403,10 +3510,7 @@ class EmailClient:
             RuntimeError: An IMAP command returned a non-OK status.
         """
         validate_imap_uid(email_id)
-        imap = await self._connect_imap()
-        try:
-            await _imap_login(imap, self.email_server.user_name, self.email_server.password.get_secret_value())
-            await _send_imap_id(imap)
+        async with self._imap_session() as imap:
             select_response = await imap.select(_quote_mailbox(mailbox))
             _raise_for_imap_error(select_response, f"SELECT mailbox {mailbox}")
 
@@ -3476,11 +3580,6 @@ class EmailClient:
                 ),
                 "parts": parts,
             }
-        finally:
-            try:
-                await imap.logout()
-            except Exception:
-                logger.info("IMAP logout failed")
 
     def _validate_attachment(self, file_path: str) -> Path:
         """Validate attachment file path."""
@@ -4015,7 +4114,8 @@ class EmailClient:
         sent_folder_name: str | None = None,
     ) -> SentCopyMutationOutcome:
         """Append a sent copy once, without replay after an ambiguous APPEND."""
-        imap = await self._connect_imap_server(incoming_server)
+        imap = await self._acquire_authenticated_imap(server=incoming_server)
+        healthy = True
         candidates = [
             sent_folder_name,
             "Sent",
@@ -4035,8 +4135,6 @@ class EmailClient:
                 continue
             folders.append(folder)
         try:
-            await _imap_login(imap, incoming_server.user_name, incoming_server.password.get_secret_value())
-            await _send_imap_id(imap)
             try:
                 append_mode = await _prepare_imap_append(imap, msg)
             except ImapUtf8UnsupportedError:
@@ -4075,8 +4173,10 @@ class EmailClient:
                         mode=append_mode,
                     )
                 except asyncio.CancelledError:
+                    healthy = False
                     return SentCopyMutationOutcome("unknown", folder, "append-unknown")
                 except Exception:
+                    healthy = False
                     return SentCopyMutationOutcome("unknown", folder, "append-unknown")
                 append_status = _imap_effect_status(append_result)
                 if append_status == "succeeded":
@@ -4087,8 +4187,11 @@ class EmailClient:
                     "append-rejected" if append_status == "failed" else "append-unknown",
                 )
             return SentCopyMutationOutcome("failed", detail="mailbox-unavailable")
+        except BaseException:
+            healthy = False
+            raise
         finally:
-            await _best_effort_imap_logout(imap)
+            await self._release_authenticated_imap(imap, server=incoming_server, healthy=healthy, best_effort=True)
 
     async def append_to_sent(
         self,
@@ -4109,10 +4212,9 @@ class EmailClient:
     ) -> AppendMutationOutcome:
         """Append exactly once and distinguish rejection from a lost result."""
         message_id = msg["Message-Id"] or "saved"
-        imap = await self._connect_imap_server(incoming_server)
+        imap = await self._acquire_authenticated_imap(server=incoming_server)
+        healthy = True
         try:
-            await _imap_login(imap, incoming_server.user_name, incoming_server.password.get_secret_value())
-            await _send_imap_id(imap)
             try:
                 append_mode = await _prepare_imap_append(imap, msg)
             except ImapUtf8UnsupportedError:
@@ -4130,8 +4232,10 @@ class EmailClient:
                     mode=append_mode,
                 )
             except asyncio.CancelledError:
+                healthy = False
                 return AppendMutationOutcome("unknown", message_id, mailbox=mailbox, detail="append-unknown")
             except Exception:
+                healthy = False
                 return AppendMutationOutcome("unknown", message_id, mailbox=mailbox, detail="append-unknown")
             append_status = _imap_effect_status(append_result)
             if append_status != "succeeded":
@@ -4154,8 +4258,11 @@ class EmailClient:
                         uid = match.group(1)
                         break
             return AppendMutationOutcome("succeeded", message_id, uid=uid, mailbox=mailbox)
+        except BaseException:
+            healthy = False
+            raise
         finally:
-            await _best_effort_imap_logout(imap)
+            await self._release_authenticated_imap(imap, server=incoming_server, healthy=healthy, best_effort=True)
 
     async def append_to_mailbox(
         self,
@@ -4813,13 +4920,8 @@ class EmailClient:
 
     async def list_mailboxes(self, pattern: str = "*", reference: str = "") -> list[MailboxInfo]:
         """List available IMAP mailboxes with flags and delimiter."""
-        imap = await self._connect_imap()
         mailboxes = []
-
-        try:
-            await _imap_login(imap, self.email_server.user_name, self.email_server.password.get_secret_value())
-            await _send_imap_id(imap)
-
+        async with self._imap_session() as imap:
             quoted_ref = _quote_mailbox(reference) if reference else '""'
             quoted_pattern = _quote_mailbox(pattern)
             # aioimaplib annotates mailbox_pattern as re.Pattern, but its wire
@@ -4829,11 +4931,6 @@ class EmailClient:
             _, data = response
 
             mailboxes.extend(_parse_list_responses(data))
-        finally:
-            try:
-                await imap.logout()
-            except Exception:
-                logger.info("IMAP logout failed")
 
         return mailboxes
 
@@ -4975,38 +5072,39 @@ class ClassicEmailHandler(EmailHandler):
         emails = []
         failed_ids = []
 
-        for email_id in email_ids:
-            try:
-                email_data = await self.incoming_client.get_email_body_by_id(
-                    email_id,
-                    mailbox,
-                    False,
-                    allowed_senders=allowed_senders,
-                    body_offset=body_offset,
-                    max_body_length=max_body_length,
-                )
-                if not email_data:
-                    failed_ids.append(email_id)
-                    continue
-                emails.append(
-                    EmailBodyResponse(
-                        email_id=email_data["email_id"],
-                        message_id=email_data.get("message_id"),
-                        in_reply_to=email_data.get("in_reply_to"),
-                        references=email_data.get("references"),
-                        subject=email_data["subject"],
-                        sender=email_data["from"],
-                        recipients=email_data["to"],
-                        date=email_data["date"],
-                        body=email_data["body"],
-                        attachments=email_data["attachments"],
-                        links=email_data.get("links", []),
-                        calendar_events=email_data.get("calendar_events", []),
+        async with self.incoming_client.shared_imap_session(mailbox):
+            for email_id in email_ids:
+                try:
+                    email_data = await self.incoming_client.get_email_body_by_id(
+                        email_id,
+                        mailbox,
+                        False,
+                        allowed_senders=allowed_senders,
+                        body_offset=body_offset,
+                        max_body_length=max_body_length,
                     )
-                )
-            except Exception as e:
-                logger.error(f"Failed to retrieve email {email_id}: {e}")
-                failed_ids.append(email_id)
+                    if not email_data:
+                        failed_ids.append(email_id)
+                        continue
+                    emails.append(
+                        EmailBodyResponse(
+                            email_id=email_data["email_id"],
+                            message_id=email_data.get("message_id"),
+                            in_reply_to=email_data.get("in_reply_to"),
+                            references=email_data.get("references"),
+                            subject=email_data["subject"],
+                            sender=email_data["from"],
+                            recipients=email_data["to"],
+                            date=email_data["date"],
+                            body=email_data["body"],
+                            attachments=email_data["attachments"],
+                            links=email_data.get("links", []),
+                            calendar_events=email_data.get("calendar_events", []),
+                        )
+                    )
+                except Exception as e:
+                    logger.error(f"Failed to retrieve email {email_id}: {e}")
+                    failed_ids.append(email_id)
 
         return EmailContentBatchResponse(
             emails=emails,

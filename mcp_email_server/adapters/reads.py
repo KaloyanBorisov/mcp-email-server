@@ -25,7 +25,7 @@ from mcp_email_server.application.reads import (
     ReadProviderError,
 )
 from mcp_email_server.config import EmailSettings
-from mcp_email_server.emails.classic import ClassicEmailHandler
+from mcp_email_server.emails.classic import ClassicEmailHandler, EmailClient
 from mcp_email_server.emails.content_view import local_stdio_read
 from mcp_email_server.emails.headers import ContentHeaderLimitError, content_headers_size
 from mcp_email_server.emails.models import (
@@ -66,94 +66,100 @@ class ClassicReadProvider:
         aggregate_body_bytes = 0
         aggregate_header_bytes = 0
         aggregate_serialized_email_bytes = 0
-        for email_id in query.email_ids:
-            try:
-                email_data = await self._handler.incoming_client.get_email_body_by_id(
-                    email_id,
-                    query.mailbox,
-                    False,
-                    allowed_senders=list(account.allowed_senders),
-                    body_offset=query.body_offset,
-                    max_body_length=query.max_body_length,
-                    include_headers=query.include_headers,
-                    include_html=query.include_html,
-                    enable_pgp_decryption=account.enable_pgp_decryption and local_stdio_read.get(),
-                )
-                if not email_data:
+        client = self._handler.incoming_client
+        async with contextlib.AsyncExitStack() as stack:
+            if isinstance(client, EmailClient):
+                await stack.enter_async_context(client.shared_imap_session(query.mailbox))
+            for email_id in query.email_ids:
+                try:
+                    email_data = await self._handler.incoming_client.get_email_body_by_id(
+                        email_id,
+                        query.mailbox,
+                        False,
+                        allowed_senders=list(account.allowed_senders),
+                        body_offset=query.body_offset,
+                        max_body_length=query.max_body_length,
+                        include_headers=query.include_headers,
+                        include_html=query.include_html,
+                        enable_pgp_decryption=account.enable_pgp_decryption and local_stdio_read.get(),
+                    )
+                    if not email_data:
+                        failed_ids.append(email_id)
+                        continue
+                    email = EmailBodyResponse(
+                        email_id=email_data["email_id"],
+                        message_id=email_data.get("message_id"),
+                        in_reply_to=email_data.get("in_reply_to"),
+                        references=email_data.get("references"),
+                        subject=email_data["subject"],
+                        sender=email_data["from"],
+                        recipients=email_data["to"],
+                        date=email_data["date"],
+                        body=email_data["body"],
+                        html_body=email_data.get("html_body"),
+                        headers=email_data.get("headers", []),
+                        attachments=email_data["attachments"],
+                        links=email_data.get("links", []),
+                        calendar_events=email_data.get("calendar_events", []),
+                        pgp_status=email_data.get("pgp_status"),
+                        provider_keywords=[
+                            flag
+                            for flag in email_data.get("_flags", [])
+                            if isinstance(flag, str) and not flag.startswith("\\")
+                        ],
+                    )
+                    selected_header_bytes = content_headers_size(email.headers, APPLICATION_LIMITS)
+                except asyncio.CancelledError:
+                    raise
+                except ContentHeaderLimitError as exc:
+                    raise ReadProviderError(str(exc)) from None
+                except Exception:
                     failed_ids.append(email_id)
                     continue
-                email = EmailBodyResponse(
-                    email_id=email_data["email_id"],
-                    message_id=email_data.get("message_id"),
-                    in_reply_to=email_data.get("in_reply_to"),
-                    references=email_data.get("references"),
-                    subject=email_data["subject"],
-                    sender=email_data["from"],
-                    recipients=email_data["to"],
-                    date=email_data["date"],
-                    body=email_data["body"],
-                    html_body=email_data.get("html_body"),
-                    headers=email_data.get("headers", []),
-                    attachments=email_data["attachments"],
-                    links=email_data.get("links", []),
-                    calendar_events=email_data.get("calendar_events", []),
-                    pgp_status=email_data.get("pgp_status"),
-                    provider_keywords=[
-                        flag
-                        for flag in email_data.get("_flags", [])
-                        if isinstance(flag, str) and not flag.startswith("\\")
-                    ],
+                body_bytes = len(email.body.encode("utf-8"))
+                if body_bytes > APPLICATION_LIMITS.body_bytes:
+                    raise ReadProviderError(
+                        f"limit_exceeded: an email body exceeds {APPLICATION_LIMITS.body_bytes} bytes"
+                    )
+                html_bytes = len(email.html_body.encode("utf-8")) if email.html_body is not None else 0
+                if html_bytes > APPLICATION_LIMITS.body_bytes:
+                    raise ReadProviderError(
+                        f"limit_exceeded: an email HTML body exceeds {APPLICATION_LIMITS.body_bytes} bytes"
+                    )
+                aggregate_body_bytes += body_bytes + html_bytes
+                if aggregate_body_bytes > APPLICATION_LIMITS.aggregate_body_bytes:
+                    raise ReadProviderError(
+                        f"limit_exceeded: email bodies exceed {APPLICATION_LIMITS.aggregate_body_bytes} bytes in total"
+                    )
+                thread_header_sizes = [
+                    len(value.encode("utf-8")) for value in (email.in_reply_to, email.references) if value is not None
+                ]
+                if any(size > APPLICATION_LIMITS.header_bytes for size in thread_header_sizes):
+                    raise ReadProviderError(
+                        f"limit_exceeded: an email thread header exceeds {APPLICATION_LIMITS.header_bytes} bytes"
+                    )
+                aggregate_header_bytes += (
+                    selected_header_bytes
+                    + len(email.email_id.encode("utf-8"))
+                    + len((email.message_id or "").encode("utf-8"))
+                    + len((email.in_reply_to or "").encode("utf-8"))
+                    + len((email.references or "").encode("utf-8"))
+                    + len(email.subject.encode("utf-8"))
+                    + len(email.sender.encode("utf-8"))
+                    + sum(len(value.encode("utf-8")) for value in email.recipients)
+                    + sum(len(value.encode("utf-8")) for value in email.attachments)
                 )
-                selected_header_bytes = content_headers_size(email.headers, APPLICATION_LIMITS)
-            except asyncio.CancelledError:
-                raise
-            except ContentHeaderLimitError as exc:
-                raise ReadProviderError(str(exc)) from None
-            except Exception:
-                failed_ids.append(email_id)
-                continue
-            body_bytes = len(email.body.encode("utf-8"))
-            if body_bytes > APPLICATION_LIMITS.body_bytes:
-                raise ReadProviderError(f"limit_exceeded: an email body exceeds {APPLICATION_LIMITS.body_bytes} bytes")
-            html_bytes = len(email.html_body.encode("utf-8")) if email.html_body is not None else 0
-            if html_bytes > APPLICATION_LIMITS.body_bytes:
-                raise ReadProviderError(
-                    f"limit_exceeded: an email HTML body exceeds {APPLICATION_LIMITS.body_bytes} bytes"
-                )
-            aggregate_body_bytes += body_bytes + html_bytes
-            if aggregate_body_bytes > APPLICATION_LIMITS.aggregate_body_bytes:
-                raise ReadProviderError(
-                    f"limit_exceeded: email bodies exceed {APPLICATION_LIMITS.aggregate_body_bytes} bytes in total"
-                )
-            thread_header_sizes = [
-                len(value.encode("utf-8")) for value in (email.in_reply_to, email.references) if value is not None
-            ]
-            if any(size > APPLICATION_LIMITS.header_bytes for size in thread_header_sizes):
-                raise ReadProviderError(
-                    f"limit_exceeded: an email thread header exceeds {APPLICATION_LIMITS.header_bytes} bytes"
-                )
-            aggregate_header_bytes += (
-                selected_header_bytes
-                + len(email.email_id.encode("utf-8"))
-                + len((email.message_id or "").encode("utf-8"))
-                + len((email.in_reply_to or "").encode("utf-8"))
-                + len((email.references or "").encode("utf-8"))
-                + len(email.subject.encode("utf-8"))
-                + len(email.sender.encode("utf-8"))
-                + sum(len(value.encode("utf-8")) for value in email.recipients)
-                + sum(len(value.encode("utf-8")) for value in email.attachments)
-            )
-            if aggregate_header_bytes > APPLICATION_LIMITS.aggregate_header_bytes:
-                raise ReadProviderError(
-                    f"limit_exceeded: email headers exceed {APPLICATION_LIMITS.aggregate_header_bytes} bytes in total"
-                )
-            # Serialized email entries, including links and calendar events, are a lower bound for the full batch.
-            aggregate_serialized_email_bytes += len(email.model_dump_json().encode("utf-8"))
-            if aggregate_serialized_email_bytes > APPLICATION_LIMITS.spill_file_bytes:
-                raise ReadProviderError(
-                    f"limit_exceeded: content result exceeds {APPLICATION_LIMITS.spill_file_bytes} spill bytes"
-                )
-            emails.append(email)
+                if aggregate_header_bytes > APPLICATION_LIMITS.aggregate_header_bytes:
+                    raise ReadProviderError(
+                        f"limit_exceeded: email headers exceed {APPLICATION_LIMITS.aggregate_header_bytes} bytes in total"
+                    )
+                # Serialized email entries, including links and calendar events, are a lower bound for the full batch.
+                aggregate_serialized_email_bytes += len(email.model_dump_json().encode("utf-8"))
+                if aggregate_serialized_email_bytes > APPLICATION_LIMITS.spill_file_bytes:
+                    raise ReadProviderError(
+                        f"limit_exceeded: content result exceeds {APPLICATION_LIMITS.spill_file_bytes} spill bytes"
+                    )
+                emails.append(email)
         return EmailContentBatchResponse(
             emails=emails,
             requested_count=len(query.email_ids),
